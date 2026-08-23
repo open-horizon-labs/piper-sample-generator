@@ -5,6 +5,7 @@ import itertools as it
 import json
 import logging
 import os
+import random
 import unicodedata
 import wave
 from collections.abc import Iterable
@@ -25,6 +26,29 @@ _LOGGER = logging.getLogger(__name__)
 logging.basicConfig(level=logging.DEBUG)
 
 
+def build_synthesis_schedule(
+    speaker_start: int,
+    speaker_end: int,
+    slerp_weights: Tuple[float, ...],
+    length_scales: Tuple[float, ...],
+    noise_scales: Tuple[float, ...],
+    noise_scale_ws: Tuple[float, ...],
+    random_seed: Optional[int],
+):
+    """Build repeatable speaker-pair and synthesis-setting cycles."""
+    settings = list(
+        it.product(slerp_weights, length_scales, noise_scales, noise_scale_ws)
+    )
+    speaker_pairs = list(
+        it.product(range(speaker_start, speaker_end), range(speaker_start, speaker_end))
+    )
+    if random_seed is not None:
+        rng = random.Random(random_seed)
+        rng.shuffle(settings)
+        rng.shuffle(speaker_pairs)
+    return settings, speaker_pairs
+
+
 # Main generation function
 def generate_samples(
     text: Union[List[str], str],
@@ -38,6 +62,10 @@ def generate_samples(
     noise_scales: Tuple[float, ...] = (0.667,),
     noise_scale_ws: Tuple[float, ...] = (0.8,),
     max_speakers: Optional[int] = None,
+    speaker_start: int = 0,
+    speaker_end: Optional[int] = None,
+    random_seed: Optional[int] = None,
+    metadata_file: Optional[Union[str, Path]] = None,
     verbose: bool = False,
     phoneme_input: bool = False,
     **kwargs,
@@ -59,6 +87,10 @@ def generate_samples(
         noise_scales (List[float]): A parameter for overall variability of the generated speech.
         noise_scale_ws (List[float]): A parameter for the stochastic duration of words/phonemes.
         max_speakers (int): The maximum speaker number to use, if the model is multi-speaker.
+        speaker_start (int): First speaker ID to include in this corpus cohort.
+        speaker_end (int): Exclusive final speaker ID for this corpus cohort.
+        random_seed (int): Shuffle speaker pairs and synthesis settings deterministically.
+        metadata_file (str): Write per-sample synthesis provenance as JSON Lines.
         verbose (bool): Enable or disable more detailed logging messages (default: False).
         phoneme_input (bool): Set to indicate given input text is phoneme input.
     Returns:
@@ -95,21 +127,30 @@ def generate_samples(
     num_speakers = config["num_speakers"]
     if max_speakers is not None:
         num_speakers = min(num_speakers, max_speakers)
+    if speaker_start < 0 or speaker_start >= num_speakers:
+        raise ValueError(f"speaker_start must be between 0 and {num_speakers - 1}")
+    if speaker_end is None:
+        speaker_end = num_speakers
+    if speaker_end <= speaker_start or speaker_end > num_speakers:
+        raise ValueError(
+            f"speaker_end must be greater than {speaker_start} and at most {num_speakers}"
+        )
 
     max_len = None
 
     sample_idx = 0
     is_done = False
-    settings_iter = it.cycle(
-        it.product(
-            slerp_weights,
-            length_scales,
-            noise_scales,
-            noise_scale_ws,
-        )
+    settings, speaker_pairs = build_synthesis_schedule(
+        speaker_start,
+        speaker_end,
+        slerp_weights,
+        length_scales,
+        noise_scales,
+        noise_scale_ws,
+        random_seed,
     )
-
-    speakers_iter = it.cycle(it.product(range(num_speakers), range(num_speakers)))
+    settings_iter = it.cycle(settings)
+    speakers_iter = it.cycle(speaker_pairs)
     speakers_batch = list(it.islice(speakers_iter, 0, batch_size))
     if isinstance(text, str) and os.path.isfile(text):
         texts = it.cycle(
@@ -126,6 +167,11 @@ def generate_samples(
 
     if file_names:
         file_names = it.cycle(file_names)
+    metadata_output = None
+    if metadata_file:
+        metadata_path = Path(metadata_file)
+        metadata_path.parent.mkdir(parents=True, exist_ok=True)
+        metadata_output = metadata_path.open("w", encoding="utf-8")
 
     batch_idx = 0
     while speakers_batch:
@@ -140,9 +186,12 @@ def generate_samples(
             speaker_2 = torch.LongTensor([s[1] for s in speakers_batch])
 
             phoneme_ids_by_batch = []
+            texts_by_batch = []
             for i in range(batch_size):
+                text_input = next(texts)
+                texts_by_batch.append(text_input)
                 phoneme_ids = get_phonemes(
-                    voice, config, next(texts), verbose, phoneme_input
+                    voice, config, text_input, verbose, phoneme_input
                 )
                 phoneme_ids_by_batch.append(phoneme_ids)
 
@@ -200,6 +249,24 @@ def generate_samples(
                     wav_file.setnchannels(1)
                     wav_file.writeframes(audio_data)
 
+                if metadata_output:
+                    metadata_output.write(
+                        json.dumps(
+                            {
+                                "file": str(wav_path.relative_to(output_dir)),
+                                "text": texts_by_batch[audio_idx],
+                                "speaker_1": speakers_batch[audio_idx][0],
+                                "speaker_2": speakers_batch[audio_idx][1],
+                                "slerp_weight": slerp_weight,
+                                "length_scale": length_scale,
+                                "noise_scale": noise_scale,
+                                "noise_scale_w": noise_scale_w,
+                            },
+                            sort_keys=True,
+                        )
+                        + "\n"
+                    )
+
                 sample_idx += 1
                 if sample_idx >= max_samples:
                     is_done = True
@@ -212,6 +279,8 @@ def generate_samples(
         speakers_batch = list(it.islice(speakers_iter, 0, batch_size))
         batch_idx += 1
 
+    if metadata_output:
+        metadata_output.close()
     _LOGGER.info("Done")
 
 
@@ -593,10 +662,29 @@ def main() -> int:
         help="Maximum number of speakers to use (default: no limit)",
     )
     parser.add_argument(
+        "--speaker-range",
+        nargs=2,
+        type=int,
+        metavar=("START", "END"),
+        help="Use the half-open speaker ID range START:END (generator only)",
+    )
+    parser.add_argument(
+        "--random-seed",
+        type=int,
+        help="Shuffle speaker pairs and synthesis settings deterministically",
+    )
+    parser.add_argument(
+        "--metadata-file",
+        help="Write per-sample synthesis provenance as JSON Lines",
+    )
+    parser.add_argument(
         "--phoneme-input", action="store_true", help="Treat input text as phoneme input"
     )
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args().__dict__
+    speaker_range = args.pop("speaker_range")
+    if speaker_range:
+        args["speaker_start"], args["speaker_end"] = speaker_range
 
     # Generate speech
     model_paths = [Path(m) for m in args["model"]]
