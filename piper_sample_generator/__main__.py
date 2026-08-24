@@ -68,6 +68,7 @@ def generate_samples(
     metadata_file: Optional[Union[str, Path]] = None,
     verbose: bool = False,
     phoneme_input: bool = False,
+    phoneme_timing: bool = False,
     **kwargs,
 ) -> None:
     """
@@ -93,12 +94,16 @@ def generate_samples(
         metadata_file (str): Write per-sample synthesis provenance as JSON Lines.
         verbose (bool): Enable or disable more detailed logging messages (default: False).
         phoneme_input (bool): Set to indicate given input text is phoneme input.
+        phoneme_timing (bool): Include measured per-phoneme timing in metadata.
+            Requires ``metadata_file`` and is derived from ``phoneme_samples``.
     Returns:
         None
     """
 
     if max_samples is None:
         max_samples = len(text)
+    if phoneme_timing and not metadata_file:
+        raise ValueError("phoneme_timing requires metadata_file")
 
     _LOGGER.debug("Loading %s", model)
     model_path = Path(model)
@@ -186,14 +191,21 @@ def generate_samples(
             speaker_2 = torch.LongTensor([s[1] for s in speakers_batch])
 
             phoneme_ids_by_batch = []
+            phoneme_traces_by_batch = []
             texts_by_batch = []
             for i in range(batch_size):
                 text_input = next(texts)
                 texts_by_batch.append(text_input)
-                phoneme_ids = get_phonemes(
-                    voice, config, text_input, verbose, phoneme_input
-                )
-                phoneme_ids_by_batch.append(phoneme_ids)
+                if phoneme_timing:
+                    trace = get_phoneme_trace(
+                        voice, config, text_input, verbose, phoneme_input
+                    )
+                    phoneme_traces_by_batch.append(trace)
+                    phoneme_ids_by_batch.append([entry["model_id"] for entry in trace])
+                else:
+                    phoneme_ids_by_batch.append(
+                        get_phonemes(voice, config, text_input, verbose, phoneme_input)
+                    )
 
             def right_pad_lists(lists):
                 max_length = max(len(lst) for lst in lists)
@@ -206,6 +218,21 @@ def generate_samples(
                 return padded_lists
 
             phoneme_ids_by_batch = right_pad_lists(phoneme_ids_by_batch)
+            if phoneme_timing:
+                phoneme_traces_by_batch = [
+                    trace
+                    + [
+                        {
+                            "kind": "padding",
+                            "token": "^",
+                            "model_id": 1,
+                            "phoneme": None,
+                            "stress": None,
+                        }
+                    ]
+                    * (len(phoneme_ids_by_batch[i]) - len(trace))
+                    for i, trace in enumerate(phoneme_traces_by_batch)
+                ]
             audio, phoneme_samples = generate_audio(
                 torch_model,
                 speaker_1,
@@ -250,22 +277,23 @@ def generate_samples(
                     wav_file.writeframes(audio_data)
 
                 if metadata_output:
-                    metadata_output.write(
-                        json.dumps(
-                            {
-                                "file": str(wav_path.relative_to(output_dir)),
-                                "text": texts_by_batch[audio_idx],
-                                "speaker_1": speakers_batch[audio_idx][0],
-                                "speaker_2": speakers_batch[audio_idx][1],
-                                "slerp_weight": slerp_weight,
-                                "length_scale": length_scale,
-                                "noise_scale": noise_scale,
-                                "noise_scale_w": noise_scale_w,
-                            },
-                            sort_keys=True,
+                    metadata = {
+                        "file": str(wav_path.relative_to(output_dir)),
+                        "text": texts_by_batch[audio_idx],
+                        "speaker_1": speakers_batch[audio_idx][0],
+                        "speaker_2": speakers_batch[audio_idx][1],
+                        "slerp_weight": slerp_weight,
+                        "length_scale": length_scale,
+                        "noise_scale": noise_scale,
+                        "noise_scale_w": noise_scale_w,
+                    }
+                    if phoneme_timing:
+                        metadata["phoneme_timing"] = build_phoneme_timing(
+                            phoneme_traces_by_batch[audio_idx],
+                            phoneme_samples[audio_idx],
+                            sample_rate,
                         )
-                        + "\n"
-                    )
+                    metadata_output.write(json.dumps(metadata, sort_keys=True) + "\n")
 
                 sample_idx += 1
                 if sample_idx >= max_samples:
@@ -298,6 +326,7 @@ def generate_samples_onnx(
     noise_scale_ws: Tuple[float, ...] = (0.8,),
     max_speakers: Optional[int] = None,
     phoneme_input: bool = False,
+    phoneme_timing: bool = False,
     **kwargs,
 ) -> None:
     """
@@ -323,6 +352,11 @@ def generate_samples_onnx(
 
     if max_samples is None:
         max_samples = len(text)
+
+    if phoneme_timing:
+        raise ValueError(
+            "phoneme_timing is only supported for .pt models exposing phoneme_samples"
+        )
 
     if not isinstance(model, list):
         model = [model]
@@ -502,13 +536,35 @@ def generate_audio(
 _PHONEMIZER = EspeakPhonemizer()
 
 
-def get_phonemes(
+def _phoneme_stress(phoneme: str) -> Tuple[str, Optional[str]]:
+    """Return an unmarked phone and explicit stress identity."""
+    stress_marks = {"ˈ": "primary", "ˌ": "secondary"}
+    stress = next(
+        (stress_marks[character] for character in phoneme if character in stress_marks),
+        None,
+    )
+    base = phoneme.replace("ˈ", "").replace("ˌ", "")
+    if base and base[-1:] in "0123456789":
+        stress = stress or {"0": "unstressed", "1": "primary", "2": "secondary"}.get(
+            base[-1]
+        )
+        base = base[:-1]
+    return base, stress
+
+
+def get_phoneme_trace(
     voice: str,
     config: Dict[str, Any],
     text: str,
     verbose: bool = False,
     phoneme_input: bool = False,
-) -> List[int]:
+) -> List[Dict[str, Any]]:
+    """Return the exact model-input token trace before batch padding.
+
+    The trace preserves separators and boundary symbols as separate entries,
+    and carries the raw phoneme plus explicit stress identity.  Model IDs are
+    copied from the configured ID map; no phone duration is estimated here.
+    """
     # Combine all sentences
     if phoneme_input:
         phonemes = list(unicodedata.normalize("NFD", text))
@@ -522,26 +578,117 @@ def get_phonemes(
         _LOGGER.debug("Phonemes: %s", phonemes)
 
     id_map = config["phoneme_id_map"]
+    trace: List[Dict[str, Any]] = []
+
+    def append_ids(
+        ids: Iterable[int],
+        *,
+        kind: str,
+        token: str,
+        phoneme: Optional[str] = None,
+        stress: Optional[str] = None,
+        phoneme_index: Optional[int] = None,
+    ) -> None:
+        phone_base = None
+        if phoneme is not None:
+            phone_base, stress_from_phone = _phoneme_stress(phoneme)
+            stress = stress or stress_from_phone
+        for token_part, model_id in enumerate(ids):
+            trace.append(
+                {
+                    "kind": kind,
+                    "token": token,
+                    "phoneme": phoneme,
+                    "phoneme_base": phone_base,
+                    "stress": stress,
+                    "model_id": int(model_id),
+                    "token_part": token_part,
+                    "phoneme_index": phoneme_index,
+                }
+            )
 
     # Beginning of utterance
-    phoneme_ids = list(id_map["^"])
-    phoneme_ids.extend(id_map["_"])
+    append_ids(id_map["^"], kind="boundary", token="^")
+    append_ids(id_map["_"], kind="separator", token="_")
 
     # Phoneme ids for just the text
-    text_phoneme_ids = []
-
-    for phoneme in phonemes:
+    for phoneme_index, phoneme in enumerate(phonemes):
         p_ids = id_map.get(phoneme)
         if p_ids is not None:
-            phoneme_ids.extend(p_ids)
-            text_phoneme_ids.extend(p_ids)
-            phoneme_ids.extend(id_map["_"])
-            text_phoneme_ids.extend(id_map["_"])
+            append_ids(
+                p_ids,
+                kind="phoneme",
+                token=phoneme,
+                phoneme=phoneme,
+                phoneme_index=phoneme_index,
+            )
+            append_ids(id_map["_"], kind="separator", token="_")
 
     # End of utterance
-    phoneme_ids.extend(id_map["$"])
+    append_ids(id_map["$"], kind="boundary", token="$")
+    return trace
 
-    return phoneme_ids
+
+def get_phonemes(
+    voice: str,
+    config: Dict[str, Any],
+    text: str,
+    verbose: bool = False,
+    phoneme_input: bool = False,
+) -> List[int]:
+    """Return model IDs, preserving the historical API."""
+    return [
+        entry["model_id"]
+        for entry in get_phoneme_trace(voice, config, text, verbose, phoneme_input)
+    ]
+
+
+def build_phoneme_timing(
+    trace: List[Dict[str, Any]],
+    phoneme_samples: torch.Tensor,
+    sample_rate: int,
+) -> Dict[str, Any]:
+    """Attach exact half-open sample spans to an input-ID trace.
+
+    ``phoneme_samples`` is the duration tensor returned by ``generate_audio``;
+    each value is a model duration in samples (including separators and
+    boundaries).  The cumulative offsets are therefore measured output timing,
+    not equal-duration estimates.
+    """
+    if sample_rate <= 0:
+        raise ValueError("sample_rate must be positive")
+    durations = phoneme_samples.detach().cpu().reshape(-1).numpy()
+    if len(trace) != len(durations):
+        raise ValueError("phoneme trace and phoneme_samples lengths differ")
+
+    timed_trace = []
+    start_sample = 0
+    for entry, duration in zip(trace, durations):
+        duration = float(duration)
+        if not np.isfinite(duration) or duration < 0:
+            raise ValueError("phoneme_samples must be finite and non-negative")
+        rounded_duration = int(round(duration))
+        if not np.isclose(duration, rounded_duration, rtol=0, atol=1e-5):
+            raise ValueError("phoneme_samples must resolve to whole samples")
+        end_sample = start_sample + rounded_duration
+        timed_entry = dict(entry)
+        timed_entry.update(
+            {
+                "duration_samples": rounded_duration,
+                "start_sample": start_sample,
+                "end_sample": end_sample,
+                "start_s": start_sample / sample_rate,
+                "end_s": end_sample / sample_rate,
+            }
+        )
+        timed_trace.append(timed_entry)
+        start_sample = end_sample
+
+    return {
+        "sample_rate": int(sample_rate),
+        "total_samples": start_sample,
+        "tokens": timed_trace,
+    }
 
 
 def slerp(v1, v2, t: float, DOT_THR: float = 0.9995, zdim: int = -1):
@@ -676,6 +823,11 @@ def main() -> int:
     parser.add_argument(
         "--metadata-file",
         help="Write per-sample synthesis provenance as JSON Lines",
+    )
+    parser.add_argument(
+        "--phoneme-timing",
+        action="store_true",
+        help="Include measured phoneme/token sample timing in metadata (generator only)",
     )
     parser.add_argument(
         "--phoneme-input", action="store_true", help="Treat input text as phoneme input"
