@@ -1,5 +1,10 @@
 # Changelog
 
+## Open Horizon Labs
+
+- Add deterministic, disjoint speaker ranges for leak-safe corpus splits.
+- Add per-WAV JSON Lines provenance for speaker pairs and synthesis settings.
+
 ## 3.2.0
 
 - Refactor as `piper_sample_generator` package

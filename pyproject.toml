@@ -32,7 +32,7 @@ dev = [
 ]
 
 [project.urls]
-"Source Code" = "http://github.com/rhasspy/piper-sample-generator"
+"Source Code" = "https://github.com/open-horizon-labs/piper-sample-generator"
 
 [tool.setuptools]
 platforms = ["any"]

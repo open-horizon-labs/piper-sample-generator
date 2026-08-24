@@ -4,6 +4,15 @@ Generate spoken audio samples using [Piper][piper] for training a wake word syst
 
 Supports normal [Piper voices][piper voices] or a special [generator][] that can mix speaker embeddings (English only).
 
+## Open Horizon Labs fork
+
+This fork adds speaker-separated corpus generation. `--speaker-range` reserves a
+half-open range of base speaker IDs, `--random-seed` shuffles speakers and
+synthesis settings reproducibly, and `--metadata-file` records the two source
+speaker IDs and synthesis settings for every WAV. Training frameworks can use
+non-overlapping ranges for train, validation, and test instead of randomly
+splitting clips made from the same voices.
+
 ## Install
 
 ``` sh
@@ -61,6 +70,13 @@ On an NVidia 2080 Ti with 11GB, a batch size of 100 was possible (generating app
 Setting `--max-speakers` to a value less than 904 (the number of speakers LibriTTS) is recommended. Because very few samples of later speakers were in the original dataset, using them can cause audio artifacts.
 
 See `--help` for more options, including the `--length-scales` (speaking speeds) and `--slerp-weights` (speaker blending) which are cycled per batch.
+
+For example, three independent cohorts from the first 700 LibriTTS speakers can
+use `--speaker-range 0 560`, `--speaker-range 560 630`, and
+`--speaker-range 630 700`. Pass a different output directory and metadata file
+for each cohort. Speaker IDs are not demographic labels; LibriTTS does not
+provide reliable age metadata, so these ranges do not establish adult or child
+coverage.
 
 ### Augmentation
 
